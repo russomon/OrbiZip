@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Zip Encrypt</title>
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div>
+          <h1>Zip Encrypt</h1>
+          <p id="statusText" class="status-text">Ready</p>
+        </div>
+        <div class="topbar-actions">
+          <div class="task-switch" role="tablist" aria-label="Task">
+            <button id="protectTab" class="is-active" type="button" role="tab" aria-selected="true">Protect</button>
+            <button id="unlockTab" type="button" role="tab" aria-selected="false">Unlock</button>
+          </div>
+          <button id="clearButton" class="quiet-button" type="button" title="Clear selected sources">
+            Clear
+          </button>
+        </div>
+      </header>
+
+      <main id="protectWorkspace" class="workspace">
+        <section class="panel sources-panel" aria-labelledby="sourcesTitle">
+          <div class="panel-head">
+            <h2 id="sourcesTitle">Sources</h2>
+            <div class="button-row">
+              <button id="pickFilesButton" type="button">Files</button>
+              <button id="pickFoldersButton" type="button">Folders</button>
+            </div>
+          </div>
+
+          <div id="dropZone" class="drop-zone" tabindex="0">
+            <span>Drop files or folders</span>
+          </div>
+
+          <ol id="sourceList" class="source-list" aria-live="polite"></ol>
+        </section>
+
+        <section class="panel settings-panel" aria-labelledby="settingsTitle">
+          <div class="panel-head">
+            <h2 id="settingsTitle">Archive</h2>
+          </div>
+
+          <label class="field">
+            <span>Save As</span>
+            <div class="path-row">
+              <input id="outputPath" type="text" spellcheck="false" />
+              <button id="saveAsButton" type="button">Browse</button>
+            </div>
+          </label>
+
+          <div id="modeSlider" class="mode-slider" role="radiogroup" aria-label="Protection mode">
+            <span id="modeThumb" class="mode-thumb" aria-hidden="true"></span>
+            <button
+              id="compatibleLabel"
+              class="mode-label is-active"
+              type="button"
+              role="radio"
+              aria-checked="true"
+              data-mode="compatible"
+            >
+              Compatible
+            </button>
+            <button
+              id="strongLabel"
+              class="mode-label"
+              type="button"
+              role="radio"
+              aria-checked="false"
+              data-mode="strong"
+            >
+              Strong ZIP
+            </button>
+            <button
+              id="secureLabel"
+              class="mode-label"
+              type="button"
+              role="radio"
+              aria-checked="false"
+              data-mode="secureContainer"
+            >
+              Secure Container
+            </button>
+          </div>
+          <div class="mode-notes">
+            <p id="compatibleNote"><strong>Compatible ZIP:</strong> opens with built-in ZIP tools on most computers. Uses weak legacy encryption. Files and folder names inside the ZIP remain visible without the password.</p>
+            <p id="strongNote" hidden><strong>Strong ZIP:</strong> AES-256 protection; some built-in ZIP tools require another app. Files and folder names inside the ZIP remain visible without the password.</p>
+            <p id="secureNote" hidden><strong>Secure Container:</strong> modern authenticated encryption that also hides filenames. Requires Zip Encrypt or compatible recovery tools to unlock.</p>
+          </div>
+
+          <label class="field">
+            <span>Password</span>
+            <input
+              id="password"
+              type="password"
+              autocomplete="new-password"
+              aria-describedby="passwordError"
+            />
+          </label>
+
+          <label class="field">
+            <span>Confirm</span>
+            <input
+              id="confirmPassword"
+              type="password"
+              autocomplete="new-password"
+              aria-describedby="passwordError"
+            />
+          </label>
+          <p id="passwordError" class="field-error" aria-live="polite"></p>
+
+          <label class="inline-control">
+            <input id="showPassword" type="checkbox" />
+            <span>Show password</span>
+          </label>
+
+          <div class="compression-section">
+            <button
+              id="compressionToggle"
+              class="compression-toggle"
+              type="button"
+              aria-expanded="false"
+              aria-controls="compressionDetails"
+            >
+              <span class="caret" aria-hidden="true"></span>
+              <span>Compression</span>
+            </button>
+            <div id="compressionDetails" class="compression-details" hidden>
+              <div id="zipCompressionOptions">
+                <div class="slider-row">
+                  <input id="compressionLevel" type="range" min="0" max="9" step="1" value="6" />
+                  <output id="compressionOutput">6</output>
+                </div>
+                <div class="compression-help">
+                  <p><strong>0:</strong> fastest, essentially no compression. Good when you just want password protection and packaging.</p>
+                  <p><strong>1-3:</strong> fast compression, modest size savings.</p>
+                  <p><strong>4-6:</strong> balanced. Usually the best everyday range.</p>
+                  <p><strong>7-8:</strong> smaller output, more CPU time.</p>
+                  <p><strong>9:</strong> maximum compression effort. Often much slower, usually only a tiny bit smaller than 6.</p>
+                </div>
+              </div>
+              <div id="secureCompressionOptions" class="secure-compression-options" hidden>
+                <p class="compression-intro">Secure Container compresses contents with Zstandard before encryption. Balanced is recommended for most files.</p>
+                <div class="compression-presets" role="radiogroup" aria-label="Secure Container compression">
+                  <button
+                    id="compressionFast"
+                    class="compression-preset"
+                    type="button"
+                    role="radio"
+                    aria-checked="false"
+                    data-preset="fast"
+                  >Fast</button>
+                  <button
+                    id="compressionBalanced"
+                    class="compression-preset is-active"
+                    type="button"
+                    role="radio"
+                    aria-checked="true"
+                    data-preset="balanced"
+                  >Balanced</button>
+                  <button
+                    id="compressionSmaller"
+                    class="compression-preset"
+                    type="button"
+                    role="radio"
+                    aria-checked="false"
+                    data-preset="smaller"
+                  >Smaller</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <label class="inline-control">
+            <input id="overwriteExisting" type="checkbox" />
+            <span>Overwrite existing archive</span>
+          </label>
+
+          <div id="archiveAlert" class="archive-alert" role="alert" hidden></div>
+
+          <button id="createButton" class="primary-button" type="button">Create ZIP</button>
+
+          <div id="resultPanel" class="result-panel" hidden></div>
+        </section>
+      </main>
+
+      <main id="unlockWorkspace" class="workspace" hidden>
+        <section class="panel sources-panel" aria-labelledby="unlockTitle">
+          <div class="panel-head">
+            <h2 id="unlockTitle">Container</h2>
+          </div>
+
+          <label class="field">
+            <span>Open</span>
+            <div class="path-row">
+              <input id="unlockContainerPath" type="text" spellcheck="false" />
+              <button id="pickContainerButton" type="button">Browse</button>
+            </div>
+          </label>
+
+          <label class="field">
+            <span>Unlock To</span>
+            <div class="path-row">
+              <input id="unlockOutputPath" type="text" spellcheck="false" />
+              <button id="pickUnlockOutputButton" type="button">Browse</button>
+            </div>
+          </label>
+        </section>
+
+        <section class="panel settings-panel" aria-labelledby="unlockSettingsTitle">
+          <div class="panel-head">
+            <h2 id="unlockSettingsTitle">Unlock</h2>
+          </div>
+
+          <label class="field">
+            <span>Password</span>
+            <input id="unlockPassword" type="password" autocomplete="current-password" />
+          </label>
+
+          <label class="inline-control">
+            <input id="showUnlockPassword" type="checkbox" />
+            <span>Show password</span>
+          </label>
+
+          <label class="inline-control">
+            <input id="overwriteUnlockExisting" type="checkbox" />
+            <span>Overwrite existing extracted items</span>
+          </label>
+
+          <div id="unlockAlert" class="archive-alert" role="alert" hidden></div>
+
+          <button id="unlockButton" class="primary-button" type="button">Unlock Container</button>
+
+          <div id="unlockResultPanel" class="result-panel" hidden></div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

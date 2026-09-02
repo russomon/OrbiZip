@@ -1,0 +1,46 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Zip Encrypt",
+  "version": "0.1.7",
+  "identifier": "com.orbit.zipencrypt",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Zip Encrypt",
+        "width": 920,
+        "height": 680,
+        "minWidth": 720,
+        "minHeight": 560,
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "fileAssociations": [
+      {
+        "ext": ["zipenc"],
+        "name": "Zip Encrypt Container",
+        "description": "Zip Encrypt secure container",
+        "role": "Viewer",
+        "mimeType": "application/x-zip-encrypt-container",
+        "rank": "Owner",
+        "exportedType": {
+          "identifier": "com.orbit.zipencrypt.container",
+          "conformsTo": ["public.data"]
+        }
+      }
+    ],
+    "icon": []
+  }
+}
