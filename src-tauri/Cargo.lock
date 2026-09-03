@@ -5487,7 +5487,7 @@ dependencies = [
 
 [[package]]
 name = "zip-encrypt"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "age",
  "serde",

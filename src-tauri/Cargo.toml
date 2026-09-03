@@ -1,6 +1,6 @@
 [package]
 name = "zip-encrypt"
-version = "0.1.7"
+version = "0.1.8"
 description = "A lightweight password-protected ZIP and secure container creator"
 authors = ["Orbit"]
 edition = "2021"
