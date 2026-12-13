@@ -51,3 +51,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 Coding agents and contributors should begin with `AGENTS.md`. Current work, future tasks,
 durable decisions, workflow, architecture, and repository navigation are maintained in the
 linked shared-context documents described there.
+
+## License
+
+OrbiZip is available under the [MIT License](LICENSE).
