@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::{self, BufWriter, Cursor, Write},
+    io::{self, BufReader, BufWriter, Cursor, Write},
     path::{Component, Path, PathBuf},
     process,
     sync::Mutex,
@@ -15,7 +15,7 @@ use zip::{
     result::{ZipError, ZipResult},
     unstable::write::FileOptionsExt,
     write::{SimpleFileOptions, ZipWriter},
-    AesMode, CompressionMethod,
+    AesMode, CompressionMethod, ZipArchive,
 };
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy)]
@@ -32,6 +32,8 @@ struct ArchiveRequest {
     sources: Vec<String>,
     output_path: String,
     password: String,
+    #[serde(default)]
+    unencrypted: bool,
     encryption: EncryptionChoice,
     compression_level: i64,
     overwrite: bool,
@@ -39,8 +41,8 @@ struct ArchiveRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ContainerExtractRequest {
-    container_path: String,
+struct ExtractRequest {
+    archive_path: String,
     output_directory: String,
     password: String,
     overwrite: bool,
@@ -56,11 +58,12 @@ struct ArchiveResult {
     bytes_in: u64,
     bytes_out: u64,
     encryption: EncryptionChoice,
+    encrypted: bool,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ContainerExtractResult {
+struct ExtractResult {
     output_directory: String,
     file_count: usize,
     directory_count: usize,
@@ -87,12 +90,22 @@ enum ArchiveError {
     EmptySources,
     #[error("Enter a password.")]
     EmptyPassword,
+    #[error("Secure Container requires password protection.")]
+    ContainerRequiresEncryption,
     #[error("Choose a save path.")]
     EmptyOutput,
     #[error("Source does not exist: {0}")]
     MissingSource(String),
-    #[error("Container does not exist: {0}")]
-    MissingContainer(String),
+    #[error("Archive does not exist: {0}")]
+    MissingArchive(String),
+    #[error("Choose a .zip or .zipenc archive.")]
+    UnsupportedArchiveExtension,
+    #[error("Enter the password for this ZIP.")]
+    ZipPasswordRequired,
+    #[error("The ZIP password is incorrect.")]
+    InvalidZipPassword,
+    #[error("Could not read the encrypted ZIP entry. Check the password and archive integrity.")]
+    UnreadableEncryptedZipEntry,
     #[error("Archive already exists. Enable overwrite or choose another path.")]
     OutputExists,
     #[error("The save folder does not exist: {0}")]
@@ -103,7 +116,7 @@ enum ArchiveError {
     InvalidArchiveName(String),
     #[error("ZIP compression level must be between 0 and 9.")]
     InvalidZipCompressionLevel,
-    #[error("Secure Container compression must be Fast, Balanced, or Smaller.")]
+    #[error("Secure Container compression must be No Compression, Fast, Balanced, or Smaller.")]
     InvalidContainerCompressionLevel,
     #[error("File operation failed: {0}")]
     Io(#[from] io::Error),
@@ -115,6 +128,8 @@ enum ArchiveError {
     Container(String),
     #[error("Extracted item already exists. Enable overwrite or choose another folder.")]
     ExtractOutputExists,
+    #[error("An extracted item would replace the archive itself. Choose another folder.")]
+    ExtractWouldReplaceArchive,
 }
 
 #[tauri::command]
@@ -123,8 +138,11 @@ fn create_archive(request: ArchiveRequest) -> Result<ArchiveResult, String> {
 }
 
 #[tauri::command]
-fn extract_container(request: ContainerExtractRequest) -> Result<ContainerExtractResult, String> {
-    extract_container_impl(request).map_err(|error| error.to_string())
+async fn extract_archive(request: ExtractRequest) -> Result<ExtractResult, String> {
+    tauri::async_runtime::spawn_blocking(move || extract_archive_impl(request))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -136,14 +154,19 @@ fn create_archive_impl(request: ArchiveRequest) -> Result<ArchiveResult, Archive
     if request.sources.is_empty() {
         return Err(ArchiveError::EmptySources);
     }
-    if request.password.is_empty() {
+    if request.unencrypted && matches!(request.encryption, EncryptionChoice::SecureContainer) {
+        return Err(ArchiveError::ContainerRequiresEncryption);
+    }
+    if !request.unencrypted && request.password.is_empty() {
         return Err(ArchiveError::EmptyPassword);
     }
     if request.output_path.trim().is_empty() {
         return Err(ArchiveError::EmptyOutput);
     }
     match request.encryption {
-        EncryptionChoice::SecureContainer if ![1, 6, 12].contains(&request.compression_level) => {
+        EncryptionChoice::SecureContainer
+            if ![0, 1, 6, 12].contains(&request.compression_level) =>
+        {
             return Err(ArchiveError::InvalidContainerCompressionLevel);
         }
         EncryptionChoice::Strong | EncryptionChoice::Compatible
@@ -201,26 +224,26 @@ fn create_archive_impl(request: ArchiveRequest) -> Result<ArchiveResult, Archive
         bytes_in: stats.bytes_in,
         bytes_out,
         encryption: request.encryption,
+        encrypted: !request.unencrypted,
     })
 }
 
-fn extract_container_impl(
-    request: ContainerExtractRequest,
-) -> Result<ContainerExtractResult, ArchiveError> {
-    if request.container_path.trim().is_empty() {
-        return Err(ArchiveError::MissingContainer("".to_string()));
+fn extract_archive_impl(request: ExtractRequest) -> Result<ExtractResult, ArchiveError> {
+    let archive_path = Path::new(request.archive_path.trim());
+    let secure = is_zipenc_path(archive_path);
+    if !secure && !has_extension(archive_path, "zip") {
+        return Err(ArchiveError::UnsupportedArchiveExtension);
     }
-    if request.password.is_empty() {
+    if secure && request.password.is_empty() {
         return Err(ArchiveError::EmptyPassword);
     }
     if request.output_directory.trim().is_empty() {
         return Err(ArchiveError::EmptyOutput);
     }
 
-    let container_path = PathBuf::from(request.container_path.trim());
-    if !container_path.exists() {
-        return Err(ArchiveError::MissingContainer(
-            container_path.display().to_string(),
+    if !archive_path.is_file() {
+        return Err(ArchiveError::MissingArchive(
+            archive_path.display().to_string(),
         ));
     }
 
@@ -231,24 +254,35 @@ fn extract_container_impl(
         ));
     }
 
-    let staging_path = unique_temp_path(&output_directory.join(".zipenc-extract"))?;
-    fs::create_dir(&staging_path)?;
-
-    let extract_result = extract_container_to_staging(&request, &container_path, &staging_path);
-    if extract_result.is_err() {
-        let _ = fs::remove_dir_all(&staging_path);
+    let archive_path = archive_path.canonicalize()?;
+    let output_directory = output_directory.canonicalize()?;
+    let staging_path = unique_temp_path(&output_directory.join(".orbizip-extract"))?;
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-    let stats = extract_result?;
-
-    let finalize_result = finalize_extraction(&staging_path, &output_directory, request.overwrite);
-    if finalize_result.is_err() {
-        let _ = fs::remove_dir_all(&staging_path);
-    }
-    finalize_result?;
+    builder.create(&staging_path)?;
+    let extracted = if secure {
+        extract_container_to_staging(&request.password, &archive_path, &staging_path)
+    } else {
+        extract_zip_to_staging(&request.password, &archive_path, &staging_path)
+    };
+    let finished = extracted.and_then(|stats| {
+        finalize_extraction(
+            &staging_path,
+            &output_directory,
+            &archive_path,
+            request.overwrite,
+        )?;
+        Ok(stats)
+    });
     let _ = fs::remove_dir_all(&staging_path);
+    let stats = finished?;
 
-    Ok(ContainerExtractResult {
-        output_directory: output_directory.display().to_string(),
+    Ok(ExtractResult {
+        output_directory: request.output_directory.trim().to_string(),
         file_count: stats.file_count,
         directory_count: stats.directory_count,
         skipped_count: stats.skipped_count,
@@ -257,7 +291,7 @@ fn extract_container_impl(
 }
 
 fn extract_container_to_staging(
-    request: &ContainerExtractRequest,
+    password: &str,
     container_path: &Path,
     staging_path: &Path,
 ) -> Result<ArchiveStats, ArchiveError> {
@@ -265,7 +299,7 @@ fn extract_container_to_staging(
     let decryptor =
         age::Decryptor::new(file).map_err(|error| ArchiveError::Container(error.to_string()))?;
     let identity =
-        age::scrypt::Identity::new(age::secrecy::SecretString::from(request.password.clone()));
+        age::scrypt::Identity::new(age::secrecy::SecretString::from(password.to_string()));
     let reader = decryptor
         .decrypt(std::iter::once(&identity as &dyn age::Identity))
         .map_err(|error| ArchiveError::Container(error.to_string()))?;
@@ -308,6 +342,106 @@ fn extract_container_to_staging(
     }
 
     Ok(stats)
+}
+
+fn extract_zip_to_staging(
+    password: &str,
+    archive_path: &Path,
+    staging_path: &Path,
+) -> Result<ArchiveStats, ArchiveError> {
+    let mut archive = ZipArchive::new(BufReader::new(File::open(archive_path)?))?;
+    let mut stats = ArchiveStats::default();
+
+    for index in 0..archive.len() {
+        let entry = if password.is_empty() {
+            archive.by_index(index)
+        } else {
+            archive.by_index_decrypt(index, password.as_bytes())
+        };
+        let mut entry = match entry {
+            Err(ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED)) => {
+                return Err(ArchiveError::ZipPasswordRequired);
+            }
+            Err(ZipError::InvalidPassword) => return Err(ArchiveError::InvalidZipPassword),
+            other => other?,
+        };
+
+        let output_path = zip_extract_path(staging_path, entry.name())?;
+        let kind = entry.unix_mode().unwrap_or_default() & 0o170000;
+        if entry.is_symlink() || !matches!(kind, 0 | 0o040000 | 0o100000) {
+            stats.skipped_count += 1;
+        } else if entry.is_dir() || kind == 0o040000 {
+            fs::create_dir_all(&output_path)?;
+            stats.directory_count += 1;
+        } else {
+            if let Some(parent) = output_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut output = BufWriter::new(File::create_new(&output_path)?);
+            let bytes = io::copy(&mut entry, &mut output).map_err(|error| {
+                if entry.encrypted()
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                    )
+                {
+                    ArchiveError::UnreadableEncryptedZipEntry
+                } else {
+                    ArchiveError::Io(error)
+                }
+            })?;
+            if bytes != entry.size() {
+                return Err(ZipError::InvalidArchive("ZIP entry size mismatch".into()).into());
+            }
+            output.flush()?;
+            stats.file_count += 1;
+            stats.bytes_in += bytes;
+        }
+    }
+
+    Ok(stats)
+}
+
+fn zip_extract_path(root: &Path, name: &str) -> Result<PathBuf, ArchiveError> {
+    let invalid_name = || ArchiveError::InvalidArchiveName(name.to_string());
+    if name.contains('\0') {
+        return Err(invalid_name());
+    }
+    let relative = Path::new(name);
+    #[cfg(windows)]
+    if relative.components().any(|component| {
+        let Component::Normal(part) = component else {
+            return false;
+        };
+        let part = part.to_string_lossy();
+        let stem = part
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        part.contains(':')
+            || part.ends_with([' ', '.'])
+            || matches!(
+                stem.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            )
+            || ["COM", "LPT"].iter().any(|prefix| {
+                stem.strip_prefix(prefix).is_some_and(|number| {
+                    matches!(
+                        number,
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    )
+                })
+            })
+    }) {
+        return Err(invalid_name());
+    }
+    let path = safe_extract_path(root, relative)?;
+    if path == root {
+        return Err(invalid_name());
+    }
+    Ok(path)
 }
 
 fn write_zip_archive(
@@ -373,9 +507,40 @@ fn write_secure_container(
     let encrypted = encryptor
         .wrap_output(writer)
         .map_err(|error| ArchiveError::Container(error.to_string()))?;
-    let compressed = zstd::stream::Encoder::new(encrypted, request.compression_level as i32)
+    let (encrypted, stats) = if request.compression_level == 0 {
+        let framed = RawZstdWriter::new(encrypted)
+            .map_err(|error| ArchiveError::Container(error.to_string()))?;
+        let (framed, stats) = write_container_payload(framed, request, output_abs)?;
+        let encrypted = framed
+            .finish()
+            .map_err(|error| ArchiveError::Container(error.to_string()))?;
+        (encrypted, stats)
+    } else {
+        let compressed = zstd::stream::Encoder::new(encrypted, request.compression_level as i32)
+            .map_err(|error| ArchiveError::Container(error.to_string()))?;
+        let (compressed, stats) = write_container_payload(compressed, request, output_abs)?;
+        let encrypted = compressed
+            .finish()
+            .map_err(|error| ArchiveError::Container(error.to_string()))?;
+        (encrypted, stats)
+    };
+    let writer = encrypted
+        .finish()
         .map_err(|error| ArchiveError::Container(error.to_string()))?;
-    let mut tar = tar::Builder::new(compressed);
+    let file = writer
+        .into_inner()
+        .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+    file.sync_all()?;
+
+    Ok(stats)
+}
+
+fn write_container_payload<W: Write>(
+    writer: W,
+    request: &ArchiveRequest,
+    output_abs: &Path,
+) -> Result<(W, ArchiveStats), ArchiveError> {
+    let mut tar = tar::Builder::new(writer);
     let mut stats = ArchiveStats::default();
     let mut used_roots = HashMap::new();
 
@@ -403,23 +568,45 @@ fn write_secure_container(
         )?;
     }
 
-    tar.finish()
-        .map_err(|error| ArchiveError::Container(error.to_string()))?;
-    let compressed = tar
+    let writer = tar
         .into_inner()
         .map_err(|error| ArchiveError::Container(error.to_string()))?;
-    let encrypted = compressed
-        .finish()
-        .map_err(|error| ArchiveError::Container(error.to_string()))?;
-    let writer = encrypted
-        .finish()
-        .map_err(|error| ArchiveError::Container(error.to_string()))?;
-    let file = writer
-        .into_inner()
-        .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
-    file.sync_all()?;
+    Ok((writer, stats))
+}
 
-    Ok(stats)
+// RFC 8878: a streaming frame with a 128 KiB window and raw blocks only.
+struct RawZstdWriter<W>(W);
+
+impl<W: Write> RawZstdWriter<W> {
+    const MAX_BLOCK_SIZE: usize = 128 * 1024;
+
+    fn new(mut writer: W) -> io::Result<Self> {
+        writer.write_all(&0xFD2FB528u32.to_le_bytes())?;
+        // No content size, checksum, or dictionary. Window log is 10 + 7.
+        writer.write_all(&[0, 7 << 3])?;
+        Ok(Self(writer))
+    }
+
+    fn finish(mut self) -> io::Result<W> {
+        self.0.write_all(&[1, 0, 0])?; // Empty final raw block.
+        Ok(self.0)
+    }
+}
+
+impl<W: Write> Write for RawZstdWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let len = bytes.len().min(Self::MAX_BLOCK_SIZE);
+        if len != 0 {
+            // The low three bits mark a non-final raw block.
+            self.0.write_all(&((len as u32) << 3).to_le_bytes()[..3])?;
+            self.0.write_all(&bytes[..len])?;
+        }
+        Ok(len)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
 }
 
 fn add_container_manifest<W: Write>(tar: &mut tar::Builder<W>) -> Result<(), ArchiveError> {
@@ -584,7 +771,7 @@ fn add_file(
     let mut source = File::open(path)?;
     let metadata = source.metadata()?;
 
-    start_encrypted_file(zip, name, request)?;
+    start_zip_file(zip, name, request)?;
     io::copy(&mut source, zip)?;
 
     stats.file_count += 1;
@@ -593,16 +780,25 @@ fn add_file(
     Ok(())
 }
 
-fn start_encrypted_file(
+fn start_zip_file(
     zip: &mut ZipWriter<BufWriter<File>>,
     name: String,
     request: &ArchiveRequest,
 ) -> ZipResult<()> {
     let options = SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Deflated)
-        .compression_level(Some(request.compression_level))
         .large_file(true)
         .unix_permissions(0o644);
+    let options = if request.compression_level == 0 {
+        options.compression_method(CompressionMethod::Stored)
+    } else {
+        options
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(Some(request.compression_level))
+    };
+
+    if request.unencrypted {
+        return zip.start_file(name, options);
+    }
 
     match request.encryption {
         EncryptionChoice::Strong => {
@@ -687,6 +883,7 @@ fn safe_extract_path(root: &Path, relative: &Path) -> Result<PathBuf, ArchiveErr
 fn finalize_extraction(
     staging_path: &Path,
     output_directory: &Path,
+    archive_path: &Path,
     overwrite: bool,
 ) -> Result<(), ArchiveError> {
     let mut moves = Vec::new();
@@ -695,21 +892,31 @@ fn finalize_extraction(
         moves.push((entry.path(), output_directory.join(entry.file_name())));
     }
 
-    if !overwrite {
-        for (_, destination) in &moves {
-            if destination.exists() {
-                return Err(ArchiveError::ExtractOutputExists);
+    for (_, destination) in &moves {
+        match fs::symlink_metadata(destination) {
+            Ok(metadata) => {
+                if !overwrite {
+                    return Err(ArchiveError::ExtractOutputExists);
+                }
+                if destination == staging_path
+                    || (metadata.is_dir() && archive_path.starts_with(destination.canonicalize()?))
+                    || fs::canonicalize(destination).is_ok_and(|path| path == archive_path)
+                {
+                    return Err(ArchiveError::ExtractWouldReplaceArchive);
+                }
             }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
     }
 
     for (source, destination) in moves {
-        if destination.exists() {
-            if destination.is_dir() {
-                fs::remove_dir_all(&destination)?;
-            } else {
-                fs::remove_file(&destination)?;
-            }
+        match fs::symlink_metadata(&destination) {
+            Ok(_) if !overwrite => return Err(ArchiveError::ExtractOutputExists),
+            Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(&destination)?,
+            Ok(_) => fs::remove_file(&destination)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
         fs::rename(source, destination)?;
     }
@@ -741,22 +948,30 @@ fn initial_open_files() -> Vec<String> {
     std::env::args_os()
         .skip(1)
         .map(PathBuf::from)
-        .filter(|path| is_zipenc_path(path))
+        .filter(|path| is_extractable_archive(path))
         .map(|path| path.display().to_string())
         .collect()
 }
 
 fn is_zipenc_path(path: &Path) -> bool {
+    has_extension(path, "zipenc")
+}
+
+fn is_extractable_archive(path: &Path) -> bool {
+    is_zipenc_path(path) || has_extension(path, "zip")
+}
+
+fn has_extension(path: &Path, expected: &str) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("zipenc"))
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(expected))
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 fn opened_url_paths(urls: &[tauri::Url]) -> Vec<String> {
     urls.iter()
         .filter_map(|url| url.to_file_path().ok())
-        .filter(|path| is_zipenc_path(path))
+        .filter(|path| is_extractable_archive(path))
         .map(|path| path.display().to_string())
         .collect()
 }
@@ -828,7 +1043,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             create_archive,
-            extract_container,
+            extract_archive,
             take_pending_open_files
         ])
         .build(tauri::generate_context!())
@@ -841,7 +1056,7 @@ pub fn run() {
             if !opened_paths.is_empty() {
                 let pending = app_handle.state::<PendingOpenFiles>();
                 push_pending_open_files(pending.inner(), opened_paths);
-                let _ = app_handle.emit("zipenc-opened", ());
+                let _ = app_handle.emit("archive-opened", ());
             }
         }
     });
@@ -852,7 +1067,34 @@ mod tests {
     use super::*;
     use std::io::Read;
     use tempfile::tempdir;
-    use zip::ZipArchive;
+
+    #[test]
+    fn file_open_accepts_zip_and_secure_container_extensions() {
+        for name in [
+            "archive.zip",
+            "archive.ZIP",
+            "archive.zipenc",
+            "archive.ZIPENC",
+        ] {
+            assert!(is_extractable_archive(Path::new(name)));
+        }
+        assert!(!is_extractable_archive(Path::new("archive.zip.txt")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_open_urls_forward_both_archive_types() {
+        let urls = [
+            tauri::Url::parse("file:///tmp/Archive%20One.ZIP").unwrap(),
+            tauri::Url::parse("file:///tmp/Archive.zipenc").unwrap(),
+            tauri::Url::parse("file:///tmp/notes.txt").unwrap(),
+            tauri::Url::parse("https://example.test/archive.zip").unwrap(),
+        ];
+        assert_eq!(
+            opened_url_paths(&urls),
+            ["/tmp/Archive One.ZIP", "/tmp/Archive.zipenc"]
+        );
+    }
 
     #[test]
     fn writes_password_protected_zipcrypto_archive() {
@@ -865,6 +1107,7 @@ mod tests {
             sources: vec![note_path.display().to_string()],
             output_path: output_path.display().to_string(),
             password: "correct horse battery staple".to_string(),
+            unencrypted: false,
             encryption: EncryptionChoice::Compatible,
             compression_level: 6,
             overwrite: false,
@@ -897,6 +1140,7 @@ mod tests {
             sources: vec![folder.display().to_string()],
             output_path: output_path.display().to_string(),
             password: "a much stronger password".to_string(),
+            unencrypted: false,
             encryption: EncryptionChoice::Strong,
             compression_level: 6,
             overwrite: false,
@@ -917,6 +1161,190 @@ mod tests {
     }
 
     #[test]
+    fn writes_stored_zip_entries_with_optional_passwords() {
+        let temp = tempdir().unwrap();
+        let note = temp.path().join("note.txt");
+        let output = temp.path().join("note.zip");
+        let contents = "packaged without compression".repeat(100);
+        fs::write(&note, &contents).unwrap();
+        let password = "test archive password";
+
+        for encryption in [EncryptionChoice::Compatible, EncryptionChoice::Strong] {
+            for unencrypted in [false, true] {
+                let result = create_archive_impl(ArchiveRequest {
+                    sources: vec![note.display().to_string()],
+                    output_path: output.display().to_string(),
+                    password: if unencrypted { "" } else { password }.to_string(),
+                    unencrypted,
+                    encryption,
+                    compression_level: 0,
+                    overwrite: true,
+                })
+                .unwrap();
+                assert_eq!(result.encrypted, !unencrypted);
+
+                let mut zip = ZipArchive::new(File::open(&output).unwrap()).unwrap();
+                let mut entry = if unencrypted {
+                    zip.by_name("note.txt").unwrap()
+                } else {
+                    assert!(matches!(
+                        zip.by_name("note.txt"),
+                        Err(ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED))
+                    ));
+                    zip.by_name_decrypt("note.txt", password.as_bytes())
+                        .unwrap()
+                };
+                assert_eq!(entry.compression(), CompressionMethod::Stored);
+                let mut decoded = String::new();
+                entry.read_to_string(&mut decoded).unwrap();
+                assert_eq!(decoded, contents);
+            }
+        }
+    }
+
+    #[test]
+    fn unlock_extracts_every_zip_variant_created_by_orbizip() {
+        let temp = tempdir().unwrap();
+        let folder = temp.path().join("Project");
+        fs::create_dir_all(folder.join("empty-folder")).unwrap();
+        fs::write(folder.join("notes.txt"), "folders and files").unwrap();
+        fs::write(folder.join("empty.txt"), "").unwrap();
+        let password = "zip round trip";
+
+        for (mode_index, encryption) in [EncryptionChoice::Compatible, EncryptionChoice::Strong]
+            .into_iter()
+            .enumerate()
+        {
+            for unencrypted in [false, true] {
+                for compression_level in [0, 6] {
+                    let label = format!("{mode_index}-{unencrypted}-{compression_level}");
+                    let archive_path = temp.path().join(format!("{label}.ZIP"));
+                    let output = temp.path().join(label);
+                    fs::create_dir(&output).unwrap();
+                    create_archive_impl(ArchiveRequest {
+                        sources: vec![folder.display().to_string()],
+                        output_path: archive_path.display().to_string(),
+                        password: if unencrypted { "" } else { password }.to_string(),
+                        unencrypted,
+                        encryption,
+                        compression_level,
+                        overwrite: false,
+                    })
+                    .unwrap();
+                    let request = |password: &str, overwrite| ExtractRequest {
+                        archive_path: archive_path.display().to_string(),
+                        output_directory: output.display().to_string(),
+                        password: password.to_string(),
+                        overwrite,
+                    };
+                    if !unencrypted {
+                        assert!(matches!(
+                            extract_archive_impl(request("", false)),
+                            Err(ArchiveError::ZipPasswordRequired)
+                        ));
+                        assert!(matches!(
+                            extract_archive_impl(request("wrong password", false)),
+                            Err(ArchiveError::InvalidZipPassword
+                                | ArchiveError::UnreadableEncryptedZipEntry)
+                        ));
+                        assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
+                    }
+                    let password = if unencrypted { "" } else { password };
+                    let result = extract_archive_impl(request(password, false)).unwrap();
+                    assert_eq!(result.file_count, 2);
+                    assert_eq!(
+                        fs::read_to_string(output.join("Project/notes.txt")).unwrap(),
+                        "folders and files"
+                    );
+                    assert!(output.join("Project/empty-folder").is_dir());
+                    assert_eq!(
+                        fs::metadata(output.join("Project/empty.txt"))
+                            .unwrap()
+                            .len(),
+                        0
+                    );
+                    assert!(matches!(
+                        extract_archive_impl(request(password, false)),
+                        Err(ArchiveError::ExtractOutputExists)
+                    ));
+                    extract_archive_impl(request(password, true)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zip_extraction_rejects_paths_outside_staging() {
+        let root = Path::new("staging");
+        for name in ["../file", "/file", "nested/../file", "name\0", "."] {
+            assert!(matches!(
+                zip_extract_path(root, name),
+                Err(ArchiveError::InvalidArchiveName(_))
+            ));
+        }
+        assert_eq!(
+            zip_extract_path(root, "folder/note.txt").unwrap(),
+            root.join("folder").join("note.txt")
+        );
+    }
+
+    #[test]
+    fn extraction_cannot_replace_its_own_archive() {
+        let temp = tempdir().unwrap();
+        let source_directory = temp.path().join("source");
+        fs::create_dir(&source_directory).unwrap();
+        let source = source_directory.join("project.zip");
+        fs::write(&source, "nested ZIP contents").unwrap();
+        let archive = temp.path().join("project.zip");
+        create_archive_impl(ArchiveRequest {
+            sources: vec![source.display().to_string()],
+            output_path: archive.display().to_string(),
+            password: String::new(),
+            unencrypted: true,
+            encryption: EncryptionChoice::Compatible,
+            compression_level: 0,
+            overwrite: false,
+        })
+        .unwrap();
+        let original = fs::read(&archive).unwrap();
+        assert!(matches!(
+            extract_archive_impl(ExtractRequest {
+                archive_path: archive.display().to_string(),
+                output_directory: temp.path().display().to_string(),
+                password: String::new(),
+                overwrite: true,
+            }),
+            Err(ArchiveError::ExtractWouldReplaceArchive)
+        ));
+        assert_eq!(fs::read(archive).unwrap(), original);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn encryption_cannot_be_bypassed_by_a_blank_password_or_in_container_mode() {
+        let temp = tempdir().unwrap();
+        let output = temp.path().join("archive");
+        let request = |encryption, unencrypted| ArchiveRequest {
+            sources: vec!["source.txt".to_string()],
+            output_path: output.display().to_string(),
+            password: String::new(),
+            unencrypted,
+            encryption,
+            compression_level: 0,
+            overwrite: false,
+        };
+        assert!(matches!(
+            create_archive_impl(request(EncryptionChoice::Strong, false)),
+            Err(ArchiveError::EmptyPassword)
+        ));
+        assert!(matches!(
+            create_archive_impl(request(EncryptionChoice::SecureContainer, true)),
+            Err(ArchiveError::ContainerRequiresEncryption)
+        ));
+        assert!(!output.exists());
+    }
+
+    #[test]
     fn writes_secure_container_with_encrypted_tar_payload() {
         let temp = tempdir().unwrap();
         let folder = temp.path().join("Project");
@@ -929,6 +1357,7 @@ mod tests {
             sources: vec![folder.display().to_string()],
             output_path: output_path.display().to_string(),
             password: "a container password".to_string(),
+            unencrypted: false,
             encryption: EncryptionChoice::SecureContainer,
             compression_level: 12,
             overwrite: false,
@@ -985,14 +1414,15 @@ mod tests {
             sources: vec![folder.display().to_string()],
             output_path: output_path.display().to_string(),
             password: "a container password".to_string(),
+            unencrypted: false,
             encryption: EncryptionChoice::SecureContainer,
             compression_level: 6,
             overwrite: false,
         })
         .unwrap();
 
-        let result = extract_container_impl(ContainerExtractRequest {
-            container_path: output_path.display().to_string(),
+        let result = extract_archive_impl(ExtractRequest {
+            archive_path: output_path.display().to_string(),
             output_directory: extract_path.display().to_string(),
             password: "a container password".to_string(),
             overwrite: false,
@@ -1003,6 +1433,66 @@ mod tests {
         assert_eq!(
             fs::read_to_string(extract_path.join("Project/nested/clip.txt")).unwrap(),
             "scene one"
+        );
+    }
+
+    #[test]
+    fn uncompressed_secure_container_uses_raw_zstd_blocks_and_unlocks() {
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("repeated.bin");
+        let output = temp.path().join("Project.zipenc");
+        let extract_path = temp.path().join("Unlocked");
+        let contents = vec![b'a'; 384 * 1024];
+        let password = "a container password";
+        fs::write(&source, &contents).unwrap();
+        fs::create_dir(&extract_path).unwrap();
+        create_archive_impl(ArchiveRequest {
+            sources: vec![source.display().to_string()],
+            output_path: output.display().to_string(),
+            password: password.to_string(),
+            unencrypted: false,
+            encryption: EncryptionChoice::SecureContainer,
+            compression_level: 0,
+            overwrite: false,
+        })
+        .unwrap();
+
+        let decryptor = age::Decryptor::new(File::open(&output).unwrap()).unwrap();
+        let identity =
+            age::scrypt::Identity::new(age::secrecy::SecretString::from(password.to_string()));
+        let mut reader = decryptor
+            .decrypt(std::iter::once(&identity as &dyn age::Identity))
+            .unwrap();
+        let mut framed = Vec::new();
+        reader.read_to_end(&mut framed).unwrap();
+        assert_eq!(&framed[..6], &[0x28, 0xb5, 0x2f, 0xfd, 0, 0x38]);
+        let mut blocks = &framed[6..];
+        let mut raw_bytes = 0;
+        loop {
+            let header = u32::from_le_bytes([blocks[0], blocks[1], blocks[2], 0]);
+            assert_eq!(header & 0b110, 0, "every block must be raw");
+            let size = (header >> 3) as usize;
+            assert!(size <= 128 * 1024);
+            raw_bytes += size;
+            blocks = &blocks[3 + size..];
+            if header & 1 != 0 {
+                break;
+            }
+        }
+        assert!(blocks.is_empty());
+        assert!(raw_bytes >= contents.len());
+
+        let result = extract_archive_impl(ExtractRequest {
+            archive_path: output.display().to_string(),
+            output_directory: extract_path.display().to_string(),
+            password: password.to_string(),
+            overwrite: false,
+        })
+        .unwrap();
+        assert_eq!(result.file_count, 1);
+        assert_eq!(
+            fs::read(extract_path.join("repeated.bin")).unwrap(),
+            contents
         );
     }
 }

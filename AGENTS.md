@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Zip Encrypt is a lightweight Tauri v2 desktop application that creates password-protected
+OrbiZip is a lightweight Tauri v2 desktop application that creates plain or password-protected
 ZIP files and encrypted `.zipenc` containers. The TypeScript frontend owns interaction and
 validation; the Rust backend owns filesystem access, compression, encryption, extraction,
 and native file-open handling.

@@ -1,3 +1,3 @@
 fn main() {
-    zip_encrypt_lib::run();
+    orbizip_lib::run();
 }

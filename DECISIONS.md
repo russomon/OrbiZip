@@ -20,6 +20,9 @@ moving sensitive operations into JavaScript or external command-line programs.
 - Strong ZIP uses WinZip AES-256 and may require an AES-capable extractor.
 - Secure Container uses the `.zipenc` extension and protects contents, filenames, and structure.
 
+Both ZIP modes default to password protection and can create an unencrypted ZIP when the user
+turns it off. Secure Container always requires a password.
+
 **Consequences:** Compatible and Strong archives remain standard `.zip` files, and internal names
 remain visible without a password. User-facing descriptions must not imply that Compatible ZIP is
 strong encryption.
@@ -42,12 +45,21 @@ provides authenticated encryption.
 
 **Consequences:** Changes to the pipeline, manifest, or path rules are file-format changes and need
 an explicit compatibility plan plus fixture-based round-trip tests. `.zipenc` is registered as an
-owned application document type so the OS can open containers with Zip Encrypt.
+owned application document type so the OS can open containers with OrbiZip.
+
+## App Identity
+
+OrbiZip is the product name. The bundle ID `com.orbit.zipencrypt`, document type
+`com.orbit.zipencrypt.container`, MIME type `application/x-zip-encrypt-container`, and
+`.zipenc` format identifiers retain their existing values for compatibility. The appearance
+setting uses `orbizip-theme` and falls back to `zip-encrypt-theme` for existing profiles.
 
 ## Compression Levels
 
-**Decision:** ZIP modes expose Deflate levels 0 through 9 and default to level 6. Secure Container
-maps Fast, Balanced, and Smaller to Zstandard levels 1, 6, and 12; Balanced is the default.
+**Decision:** ZIP modes use Stored at level 0 and Deflate at levels 1 through 9. The default is 6.
+Secure Container maps Fast, Balanced, and Smaller to Zstandard levels 1, 6, and 12. Balanced is
+the default. No Compression writes raw blocks inside a standard Zstandard frame so the existing
+reader and encrypted container format still work.
 
 **Consequences:** Backend validation must remain aligned with the frontend controls.
 
@@ -70,9 +82,9 @@ made unique with `-2`, `-3`, and so on.
 
 ## Native Open Events
 
-**Decision:** Queue `.zipenc` paths from launch arguments and native open events in Rust, then let
-the frontend drain the queue through `take_pending_open_files`. Runtime opens also emit
-`zipenc-opened`.
+**Decision:** Queue `.zip` and `.zipenc` paths from launch arguments and native open events in
+Rust, then let the frontend drain the queue through `take_pending_open_files`. Runtime opens emit
+`archive-opened`. On macOS, OrbiZip is an alternate ZIP handler and owns the `.zipenc` type.
 
 **Consequences:** Preserve both cold-start and already-running application paths when changing
 file-association behavior.

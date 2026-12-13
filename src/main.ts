@@ -1,16 +1,30 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { setTheme as setAppTheme } from "@tauri-apps/api/app";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import "./styles.css";
 
 type EncryptionMode = "strong" | "compatible" | "secureContainer";
-type SecureCompressionPreset = "fast" | "balanced" | "smaller";
+const secureCompressionPresets = ["none", "fast", "balanced", "smaller"] as const;
+type SecureCompressionPreset = (typeof secureCompressionPresets)[number];
+type ThemePreference = "system" | "light" | "dark";
+
+const themeStorageKey = "orbizip-theme";
+const systemThemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
 
 const secureCompressionLevels: Record<SecureCompressionPreset, number> = {
+  none: 0,
   fast: 1,
   balanced: 6,
   smaller: 12
+};
+
+const secureCompressionNotes: Record<SecureCompressionPreset, string> = {
+  none: "Packages files without compressing them. Contents and names are still encrypted.",
+  fast: "Uses fast Zstandard compression before encryption.",
+  balanced: "Uses Zstandard before encryption to balance speed and size. Recommended for most files.",
+  smaller: "Spends more time on Zstandard compression to try to reduce size before encryption."
 };
 
 type ArchiveResult = {
@@ -21,9 +35,10 @@ type ArchiveResult = {
   bytesIn: number;
   bytesOut: number;
   encryption: EncryptionMode;
+  encrypted: boolean;
 };
 
-type ContainerExtractResult = {
+type ExtractResult = {
   outputDirectory: string;
   fileCount: number;
   directoryCount: number;
@@ -35,13 +50,14 @@ type ArchiveRequest = {
   sources: string[];
   outputPath: string;
   password: string;
+  unencrypted: boolean;
   encryption: EncryptionMode;
   compressionLevel: number;
   overwrite: boolean;
 };
 
-type ContainerExtractRequest = {
-  containerPath: string;
+type ExtractRequest = {
+  archivePath: string;
   outputDirectory: string;
   password: string;
   overwrite: boolean;
@@ -52,18 +68,25 @@ const state = {
   encryption: "compatible" as EncryptionMode,
   secureCompression: "balanced" as SecureCompressionPreset,
   task: "protect" as "protect" | "unlock",
+  theme: readThemePreference(),
   busy: false
 };
+
+let pendingOpenArchive: string | undefined;
 
 const els = {
   statusText: byId<HTMLElement>("statusText"),
   clearButton: byId<HTMLButtonElement>("clearButton"),
+  themeSelect: byId<HTMLSelectElement>("themeSelect"),
   pickFilesButton: byId<HTMLButtonElement>("pickFilesButton"),
   pickFoldersButton: byId<HTMLButtonElement>("pickFoldersButton"),
   dropZone: byId<HTMLElement>("dropZone"),
   sourceList: byId<HTMLOListElement>("sourceList"),
   outputPath: byId<HTMLInputElement>("outputPath"),
   saveAsButton: byId<HTMLButtonElement>("saveAsButton"),
+  passwordProtectControl: byId<HTMLElement>("passwordProtectControl"),
+  passwordProtect: byId<HTMLInputElement>("passwordProtect"),
+  passwordFields: byId<HTMLElement>("passwordFields"),
   password: byId<HTMLInputElement>("password"),
   confirmPassword: byId<HTMLInputElement>("confirmPassword"),
   passwordError: byId<HTMLElement>("passwordError"),
@@ -75,6 +98,7 @@ const els = {
   secureLabel: byId<HTMLButtonElement>("secureLabel"),
   compatibleNote: byId<HTMLElement>("compatibleNote"),
   strongNote: byId<HTMLElement>("strongNote"),
+  plainZipNote: byId<HTMLElement>("plainZipNote"),
   secureNote: byId<HTMLElement>("secureNote"),
   compressionToggle: byId<HTMLButtonElement>("compressionToggle"),
   compressionDetails: byId<HTMLElement>("compressionDetails"),
@@ -82,9 +106,7 @@ const els = {
   compressionOutput: byId<HTMLOutputElement>("compressionOutput"),
   zipCompressionOptions: byId<HTMLElement>("zipCompressionOptions"),
   secureCompressionOptions: byId<HTMLElement>("secureCompressionOptions"),
-  compressionFast: byId<HTMLButtonElement>("compressionFast"),
-  compressionBalanced: byId<HTMLButtonElement>("compressionBalanced"),
-  compressionSmaller: byId<HTMLButtonElement>("compressionSmaller"),
+  secureCompressionNote: byId<HTMLElement>("secureCompressionNote"),
   overwriteExisting: byId<HTMLInputElement>("overwriteExisting"),
   archiveAlert: byId<HTMLElement>("archiveAlert"),
   createButton: byId<HTMLButtonElement>("createButton"),
@@ -93,16 +115,24 @@ const els = {
   unlockTab: byId<HTMLButtonElement>("unlockTab"),
   protectWorkspace: byId<HTMLElement>("protectWorkspace"),
   unlockWorkspace: byId<HTMLElement>("unlockWorkspace"),
-  unlockContainerPath: byId<HTMLInputElement>("unlockContainerPath"),
-  pickContainerButton: byId<HTMLButtonElement>("pickContainerButton"),
+  unlockArchivePath: byId<HTMLInputElement>("unlockArchivePath"),
+  pickArchiveButton: byId<HTMLButtonElement>("pickArchiveButton"),
   unlockOutputPath: byId<HTMLInputElement>("unlockOutputPath"),
   pickUnlockOutputButton: byId<HTMLButtonElement>("pickUnlockOutputButton"),
   unlockPassword: byId<HTMLInputElement>("unlockPassword"),
+  unlockPasswordLabel: byId<HTMLElement>("unlockPasswordLabel"),
   showUnlockPassword: byId<HTMLInputElement>("showUnlockPassword"),
   overwriteUnlockExisting: byId<HTMLInputElement>("overwriteUnlockExisting"),
   unlockAlert: byId<HTMLElement>("unlockAlert"),
   unlockButton: byId<HTMLButtonElement>("unlockButton"),
   unlockResultPanel: byId<HTMLElement>("unlockResultPanel")
+};
+
+const secureCompressionButtons: Record<SecureCompressionPreset, HTMLButtonElement> = {
+  none: byId("compressionNone"),
+  fast: byId("compressionFast"),
+  balanced: byId("compressionBalanced"),
+  smaller: byId("compressionSmaller")
 };
 
 function byId<T extends HTMLElement>(id: string): T {
@@ -111,6 +141,32 @@ function byId<T extends HTMLElement>(id: string): T {
     throw new Error(`Missing element: ${id}`);
   }
   return element as T;
+}
+
+function readThemePreference(): ThemePreference {
+  const preference = document.documentElement.dataset.themePreference;
+  return preference === "light" || preference === "dark" ? preference : "system";
+}
+
+function applyTheme(): void {
+  const resolvedTheme =
+    state.theme === "system" ? (systemThemeQuery.matches ? "dark" : "light") : state.theme;
+  document.documentElement.dataset.theme = resolvedTheme;
+  document.documentElement.dataset.themePreference = state.theme;
+  els.themeSelect.value = state.theme;
+  if (isTauri()) {
+    void setAppTheme(state.theme === "system" ? null : state.theme).catch(() => undefined);
+  }
+}
+
+function setThemePreference(theme: ThemePreference): void {
+  state.theme = theme;
+  try {
+    localStorage.setItem(themeStorageKey, theme);
+  } catch {
+    // The current selection still applies for this session.
+  }
+  applyTheme();
 }
 
 function normalizeSelection(selection: string | string[] | null): string[] {
@@ -192,16 +248,20 @@ function extensionForMode(mode: EncryptionMode = state.encryption): string {
   return mode === "secureContainer" ? ".zipenc" : ".zip";
 }
 
+function isSecureContainer(path: string): boolean {
+  return path.toLowerCase().endsWith(".zipenc");
+}
+
+function isExtractableArchive(path: string): boolean {
+  return isSecureContainer(path) || path.toLowerCase().endsWith(".zip");
+}
+
 function outputKindForMode(mode: EncryptionMode = state.encryption): string {
   return mode === "secureContainer" ? "container" : "archive";
 }
 
 function isEncryptionMode(value: string | undefined): value is EncryptionMode {
   return value === "compatible" || value === "strong" || value === "secureContainer";
-}
-
-function isSecureCompressionPreset(value: string | undefined): value is SecureCompressionPreset {
-  return value === "fast" || value === "balanced" || value === "smaller";
 }
 
 function replaceKnownExtension(path: string, nextMode: EncryptionMode, previousMode?: EncryptionMode): string {
@@ -259,6 +319,7 @@ function setBusy(busy: boolean): void {
     els.pickFilesButton,
     els.pickFoldersButton,
     els.saveAsButton,
+    els.passwordProtect,
     els.password,
     els.confirmPassword,
     els.showPassword,
@@ -267,14 +328,12 @@ function setBusy(busy: boolean): void {
     els.secureLabel,
     els.compressionToggle,
     els.compressionLevel,
-    els.compressionFast,
-    els.compressionBalanced,
-    els.compressionSmaller,
+    ...Object.values(secureCompressionButtons),
     els.overwriteExisting,
     els.createButton,
     els.protectTab,
     els.unlockTab,
-    els.pickContainerButton,
+    els.pickArchiveButton,
     els.pickUnlockOutputButton,
     els.unlockPassword,
     els.showUnlockPassword,
@@ -284,14 +343,13 @@ function setBusy(busy: boolean): void {
     element.disabled = busy;
   }
   els.outputPath.readOnly = busy;
-  els.unlockContainerPath.readOnly = busy;
+  els.unlockArchivePath.readOnly = busy;
   els.unlockOutputPath.readOnly = busy;
-  els.createButton.textContent = busy
-    ? "Creating..."
-    : state.encryption === "secureContainer"
-      ? "Create Container"
-      : "Create ZIP";
-  els.unlockButton.textContent = busy ? "Unlocking..." : "Unlock Container";
+  renderCreateButton();
+  renderUnlockControls();
+  if (!busy) {
+    showPendingOpenArchive();
+  }
 }
 
 function renderTask(): void {
@@ -306,6 +364,20 @@ function renderTask(): void {
   setStatus(unlock ? "Ready to unlock" : state.sources.length ? `${state.sources.length} selected` : "Ready");
 }
 
+function requiresPassword(): boolean {
+  return state.encryption === "secureContainer" || els.passwordProtect.checked;
+}
+
+function renderCreateButton(): void {
+  if (state.busy) {
+    els.createButton.textContent = "Creating...";
+  } else if (state.encryption === "secureContainer") {
+    els.createButton.textContent = "Create Secure Container";
+  } else {
+    els.createButton.textContent = requiresPassword() ? "Create ZIP" : "Create Unencrypted ZIP";
+  }
+}
+
 function renderEncryptionMode(): void {
   const compatible = state.encryption === "compatible";
   const strong = state.encryption === "strong";
@@ -317,22 +389,29 @@ function renderEncryptionMode(): void {
   els.compatibleLabel.setAttribute("aria-checked", String(compatible));
   els.strongLabel.setAttribute("aria-checked", String(strong));
   els.secureLabel.setAttribute("aria-checked", String(secure));
-  els.compatibleNote.hidden = !compatible;
-  els.strongNote.hidden = !strong;
+  const protectedArchive = requiresPassword();
+  els.compatibleNote.hidden = !compatible || !protectedArchive;
+  els.strongNote.hidden = !strong || !protectedArchive;
+  els.plainZipNote.hidden = protectedArchive;
   els.secureNote.hidden = !secure;
+  els.passwordProtectControl.hidden = secure;
+  els.passwordFields.hidden = !protectedArchive;
   els.zipCompressionOptions.hidden = secure;
   els.secureCompressionOptions.hidden = !secure;
   els.overwriteExisting.nextElementSibling!.textContent =
     secure ? "Overwrite existing container" : "Overwrite existing archive";
-  els.createButton.textContent = secure ? "Create Container" : "Create ZIP";
+  renderCreateButton();
 }
 
 function renderSecureCompression(): void {
-  for (const button of [els.compressionFast, els.compressionBalanced, els.compressionSmaller]) {
-    const active = button.dataset.preset === state.secureCompression;
+  for (const preset of secureCompressionPresets) {
+    const button = secureCompressionButtons[preset];
+    const active = preset === state.secureCompression;
     button.classList.toggle("is-active", active);
     button.setAttribute("aria-checked", String(active));
+    button.tabIndex = active ? 0 : -1;
   }
+  els.secureCompressionNote.textContent = secureCompressionNotes[state.secureCompression];
 }
 
 function setSecureCompression(preset: SecureCompressionPreset): void {
@@ -349,28 +428,52 @@ function setEncryptionMode(nextMode: EncryptionMode): void {
   renderEncryptionMode();
 }
 
-function openContainerInUnlock(path: string): void {
+function renderUnlockControls(): void {
+  const secure = isSecureContainer(els.unlockArchivePath.value.trim());
+  els.unlockPasswordLabel.textContent = secure ? "Password (required)" : "Password (if protected)";
+  els.unlockPassword.placeholder = secure ? "" : "Leave blank for an unencrypted ZIP";
+  els.unlockButton.textContent = state.busy ? "Extracting..." : "Extract Archive";
+}
+
+function resetUnlockArchiveFeedback(): void {
+  els.unlockPassword.value = "";
+  els.showUnlockPassword.checked = false;
+  els.unlockPassword.type = "password";
+  els.unlockResultPanel.hidden = true;
+  setUnlockAlert("");
+  renderUnlockControls();
+}
+
+function openArchiveInUnlock(path: string): void {
   state.task = "unlock";
-  els.unlockContainerPath.value = path;
+  els.unlockArchivePath.value = path;
   if (!els.unlockOutputPath.value) {
     els.unlockOutputPath.value = dirname(path);
   }
-  els.unlockResultPanel.hidden = true;
-  setUnlockAlert("");
+  resetUnlockArchiveFeedback();
   renderTask();
   setStatus(`Ready to unlock ${basename(path)}`);
   els.unlockPassword.focus();
 }
 
+function showPendingOpenArchive(): void {
+  if (!state.busy && pendingOpenArchive) {
+    const path = pendingOpenArchive;
+    pendingOpenArchive = undefined;
+    openArchiveInUnlock(path);
+  }
+}
+
 async function drainPendingOpenFiles(): Promise<void> {
   try {
     const paths = await invoke<string[]>("take_pending_open_files");
-    const [path] = paths.filter((candidate) => candidate.toLowerCase().endsWith(".zipenc")).slice(-1);
+    const [path] = paths.filter(isExtractableArchive).slice(-1);
     if (path) {
-      openContainerInUnlock(path);
+      pendingOpenArchive = path;
+      showPendingOpenArchive();
     }
   } catch (error) {
-    setStatus(`Could not read opened container: ${String(error)}`, "error");
+    setStatus(`Could not read opened archive: ${String(error)}`, "error");
   }
 }
 
@@ -399,8 +502,8 @@ function clearPasswordErrorIfResolved(): void {
 }
 
 function validateRequest(): ArchiveRequest | null {
-  const password = els.password.value;
-  const confirm = els.confirmPassword.value;
+  const unencrypted = !requiresPassword();
+  const password = unencrypted ? "" : els.password.value;
   const outputPath = els.outputPath.value.trim() || suggestOutputPath();
 
   setPasswordError("");
@@ -414,11 +517,11 @@ function validateRequest(): ArchiveRequest | null {
     setArchiveAlert("Choose a save path.");
     return null;
   }
-  if (!password) {
+  if (!unencrypted && !password) {
     setPasswordError("Password is required.", els.password);
     return null;
   }
-  if (password !== confirm) {
+  if (!unencrypted && password !== els.confirmPassword.value) {
     setPasswordError("Passwords do not match.", els.confirmPassword);
     return null;
   }
@@ -429,6 +532,7 @@ function validateRequest(): ArchiveRequest | null {
     sources: state.sources,
     outputPath: finalOutputPath,
     password,
+    unencrypted,
     encryption: state.encryption,
     compressionLevel:
       state.encryption === "secureContainer"
@@ -438,29 +542,29 @@ function validateRequest(): ArchiveRequest | null {
   };
 }
 
-function validateUnlockRequest(): ContainerExtractRequest | null {
-  const containerPath = els.unlockContainerPath.value.trim();
+function validateUnlockRequest(): ExtractRequest | null {
+  const archivePath = els.unlockArchivePath.value.trim();
   const outputDirectory = els.unlockOutputPath.value.trim();
   const password = els.unlockPassword.value;
 
   setUnlockAlert("");
 
-  if (!containerPath) {
-    setUnlockAlert("Choose a .zipenc container.");
+  if (!isExtractableArchive(archivePath)) {
+    setUnlockAlert("Choose a .zip or .zipenc archive.");
     return null;
   }
   if (!outputDirectory) {
-    setUnlockAlert("Choose where to unlock it.");
+    setUnlockAlert("Choose a folder for the extracted files.");
     return null;
   }
-  if (!password) {
-    setUnlockAlert("Password is required.");
+  if (isSecureContainer(archivePath) && !password) {
+    setUnlockAlert("Enter the password for this Secure Container.");
     els.unlockPassword.focus();
     return null;
   }
 
   return {
-    containerPath,
+    archivePath,
     outputDirectory,
     password,
     overwrite: els.overwriteUnlockExisting.checked
@@ -471,9 +575,11 @@ function renderResult(result: ArchiveResult): void {
   const encryption =
     result.encryption === "secureContainer"
       ? "Secure Container"
-      : result.encryption === "strong"
-        ? "AES-256 ZIP"
-        : "Compatible ZIP";
+      : !result.encrypted
+        ? "Unencrypted ZIP"
+        : result.encryption === "strong"
+          ? "AES-256 ZIP"
+          : "ZipCrypto ZIP";
   els.resultPanel.hidden = false;
   els.resultPanel.replaceChildren();
 
@@ -491,12 +597,12 @@ function renderResult(result: ArchiveResult): void {
   els.resultPanel.append(title, stats, path);
 }
 
-function renderUnlockResult(result: ContainerExtractResult): void {
+function renderUnlockResult(result: ExtractResult): void {
   els.unlockResultPanel.hidden = false;
   els.unlockResultPanel.replaceChildren();
 
   const title = document.createElement("strong");
-  title.textContent = "Container unlocked";
+  title.textContent = "Archive extracted";
 
   const stats = document.createElement("p");
   stats.textContent = `${result.fileCount} files, ${result.directoryCount} folders, ${formatBytes(
@@ -538,6 +644,25 @@ els.clearButton.addEventListener("click", () => {
   setStatus("Ready");
 });
 
+els.themeSelect.addEventListener("change", () => {
+  const theme = els.themeSelect.value;
+  if (theme === "system" || theme === "light" || theme === "dark") {
+    setThemePreference(theme);
+  }
+});
+
+const handleSystemThemeChange = (): void => {
+  if (state.theme === "system") {
+    applyTheme();
+  }
+};
+
+if (typeof systemThemeQuery.addEventListener === "function") {
+  systemThemeQuery.addEventListener("change", handleSystemThemeChange);
+} else {
+  systemThemeQuery.addListener(handleSystemThemeChange);
+}
+
 els.protectTab.addEventListener("click", () => {
   state.task = "protect";
   renderTask();
@@ -550,7 +675,7 @@ els.unlockTab.addEventListener("click", () => {
 
 els.saveAsButton.addEventListener("click", async () => {
   const extension = extensionForMode().slice(1);
-  const filterName = state.encryption === "secureContainer" ? "Zip Encrypt Container" : "ZIP Archive";
+  const filterName = state.encryption === "secureContainer" ? "OrbiZip Container" : "ZIP Archive";
   const outputPath = await save({
     defaultPath: els.outputPath.value || suggestOutputPath(),
     filters: [{ name: filterName, extensions: [extension] }]
@@ -561,14 +686,14 @@ els.saveAsButton.addEventListener("click", async () => {
   }
 });
 
-els.pickContainerButton.addEventListener("click", async () => {
-  const containerPath = await open({
+els.pickArchiveButton.addEventListener("click", async () => {
+  const archivePath = await open({
     multiple: false,
-    filters: [{ name: "Zip Encrypt Container", extensions: ["zipenc"] }]
+    filters: [{ name: "Archives", extensions: ["zip", "zipenc"] }]
   });
-  const [path] = normalizeSelection(containerPath);
+  const [path] = normalizeSelection(archivePath);
   if (path) {
-    openContainerInUnlock(path);
+    openArchiveInUnlock(path);
   }
 });
 
@@ -589,31 +714,22 @@ for (const modeButton of [els.compatibleLabel, els.strongLabel, els.secureLabel]
   });
 }
 
-for (const presetButton of [els.compressionFast, els.compressionBalanced, els.compressionSmaller]) {
-  presetButton.addEventListener("click", () => {
-    if (isSecureCompressionPreset(presetButton.dataset.preset)) {
-      setSecureCompression(presetButton.dataset.preset);
-    }
-  });
+for (const preset of secureCompressionPresets) {
+  secureCompressionButtons[preset].addEventListener("click", () => setSecureCompression(preset));
 }
 
 els.secureCompressionOptions.addEventListener("keydown", (event) => {
-  const presets: SecureCompressionPreset[] = ["fast", "balanced", "smaller"];
-  const currentIndex = presets.indexOf(state.secureCompression);
-  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {
+  if (state.busy || !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) {
     return;
   }
 
   event.preventDefault();
-  const direction = event.key === "ArrowLeft" ? -1 : 1;
-  const nextIndex = Math.max(0, Math.min(presets.length - 1, currentIndex + direction));
-  const nextPreset = presets[nextIndex];
+  const currentIndex = secureCompressionPresets.indexOf(state.secureCompression);
+  const direction = event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 1;
+  const count = secureCompressionPresets.length;
+  const nextPreset = secureCompressionPresets[(currentIndex + direction + count) % count];
   setSecureCompression(nextPreset);
-  ({
-    fast: els.compressionFast,
-    balanced: els.compressionBalanced,
-    smaller: els.compressionSmaller
-  })[nextPreset].focus();
+  secureCompressionButtons[nextPreset].focus();
 });
 
 els.modeSlider.addEventListener("keydown", (event) => {
@@ -629,11 +745,24 @@ els.modeSlider.addEventListener("keydown", (event) => {
   }
 });
 
-els.showPassword.addEventListener("change", () => {
+function renderPasswordVisibility(): void {
   const type = els.showPassword.checked ? "text" : "password";
   els.password.type = type;
   els.confirmPassword.type = type;
+}
+
+els.passwordProtect.addEventListener("change", () => {
+  if (!els.passwordProtect.checked) {
+    els.password.value = "";
+    els.confirmPassword.value = "";
+    els.showPassword.checked = false;
+    renderPasswordVisibility();
+  }
+  setPasswordError("");
+  renderEncryptionMode();
 });
+
+els.showPassword.addEventListener("change", renderPasswordVisibility);
 
 els.showUnlockPassword.addEventListener("change", () => {
   els.unlockPassword.type = els.showUnlockPassword.checked ? "text" : "password";
@@ -648,7 +777,8 @@ els.compressionLevel.addEventListener("input", () => {
 
 els.outputPath.addEventListener("input", () => setArchiveAlert(""));
 els.overwriteExisting.addEventListener("change", () => setArchiveAlert(""));
-els.unlockContainerPath.addEventListener("input", () => setUnlockAlert(""));
+els.unlockArchivePath.addEventListener("input", resetUnlockArchiveFeedback);
+els.unlockPassword.addEventListener("input", () => setUnlockAlert(""));
 els.unlockOutputPath.addEventListener("input", () => setUnlockAlert(""));
 els.overwriteUnlockExisting.addEventListener("change", () => setUnlockAlert(""));
 
@@ -685,18 +815,21 @@ els.createButton.addEventListener("click", async () => {
 });
 
 els.unlockButton.addEventListener("click", async () => {
+  if (state.busy) {
+    return;
+  }
   const request = validateUnlockRequest();
-  if (!request || state.busy) {
+  if (!request) {
     return;
   }
 
   setBusy(true);
-  setStatus("Unlocking container", "busy");
+  setStatus("Extracting archive", "busy");
   setUnlockAlert("");
   els.unlockResultPanel.hidden = true;
 
   try {
-    const result = await invoke<ContainerExtractResult>("extract_container", { request });
+    const result = await invoke<ExtractResult>("extract_archive", { request });
     renderUnlockResult(result);
     els.unlockPassword.value = "";
     setStatus("Done", "success");
@@ -708,40 +841,42 @@ els.unlockButton.addEventListener("click", async () => {
   }
 });
 
-getCurrentWebview()
-  .onDragDropEvent((event) => {
-    els.dropZone.classList.toggle("is-over", event.payload.type === "over");
-    if (event.payload.type === "drop") {
-      if (state.task === "unlock") {
-        const [containerPath] = event.payload.paths.filter((path) =>
-          path.toLowerCase().endsWith(".zipenc")
-        );
-        if (containerPath) {
-          openContainerInUnlock(containerPath);
-        } else {
-          setUnlockAlert("Drop a .zipenc container to unlock.");
-        }
-      } else {
-        addSources(event.payload.paths);
-      }
-    }
-    if (event.payload.type === "leave") {
-      els.dropZone.classList.remove("is-over");
-    }
-  })
-  .catch(() => {
-    setStatus("Open the desktop app to use file access", "error");
-  });
-
+applyTheme();
 renderSources();
 renderEncryptionMode();
 renderSecureCompression();
+renderUnlockControls();
 renderTask();
 
-listen("zipenc-opened", () => {
-  void drainPendingOpenFiles();
-}).catch((error) => {
-  setStatus(`Could not listen for opened containers: ${String(error)}`, "error");
-});
+if (isTauri()) {
+  getCurrentWebview()
+    .onDragDropEvent((event) => {
+      els.dropZone.classList.toggle("is-over", event.payload.type === "over");
+      if (event.payload.type === "drop" && !state.busy) {
+        if (state.task === "unlock") {
+          const path = event.payload.paths.find(isExtractableArchive);
+          if (path) {
+            openArchiveInUnlock(path);
+          } else {
+            setUnlockAlert("Drop a .zip or .zipenc archive to extract.");
+          }
+        } else {
+          addSources(event.payload.paths);
+        }
+      }
+      if (event.payload.type === "leave") {
+        els.dropZone.classList.remove("is-over");
+      }
+    })
+    .catch(() => {
+      setStatus("File access is unavailable", "error");
+    });
 
-void drainPendingOpenFiles();
+  listen("archive-opened", () => {
+    void drainPendingOpenFiles();
+  })
+    .catch((error) => {
+      setStatus(`Could not listen for opened archives: ${String(error)}`, "error");
+    })
+    .then(drainPendingOpenFiles);
+}

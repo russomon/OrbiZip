@@ -45,7 +45,9 @@ There is currently no standalone frontend test suite or CI workflow.
 
 ## Assets
 
-- `src-tauri/icons/app-icon.png`: 1024x1024 source application icon.
+- `assets/branding/app-icon/`: original OrbiZip icon package, including the SVG master,
+  transparent 1024x1024 PNG, and supplied ICNS.
+- `src-tauri/icons/app-icon.png`: build copy of the 1024x1024 PNG.
 - `src-tauri/icons/icon.icns`: macOS application icon.
 - `src-tauri/icons/icon.ico`: Windows application icon.
 - `src-tauri/icons/*.png`, `src-tauri/icons/ios/`, and `src-tauri/icons/android/`: generated

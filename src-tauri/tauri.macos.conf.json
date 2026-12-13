@@ -1,0 +1,25 @@
+{
+  "bundle": {
+    "fileAssociations": [
+      {
+        "ext": ["zipenc"],
+        "name": "OrbiZip Container",
+        "description": "OrbiZip secure container",
+        "role": "Viewer",
+        "mimeType": "application/x-zip-encrypt-container",
+        "rank": "Owner",
+        "exportedType": {
+          "identifier": "com.orbit.zipencrypt.container",
+          "conformsTo": ["public.data"]
+        }
+      },
+      {
+        "ext": ["zip"],
+        "name": "ZIP Archive",
+        "contentTypes": ["public.zip-archive"],
+        "role": "Viewer",
+        "rank": "Alternate"
+      }
+    ]
+  }
+}

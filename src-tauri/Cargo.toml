@@ -1,6 +1,6 @@
 [package]
-name = "zip-encrypt"
-version = "0.1.8"
+name = "orbizip"
+version = "0.1.15"
 description = "A lightweight password-protected ZIP and secure container creator"
 authors = ["Orbit"]
 edition = "2021"
@@ -8,11 +8,11 @@ license = "MIT"
 build = "build.rs"
 
 [lib]
-name = "zip_encrypt_lib"
+name = "orbizip_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [[bin]]
-name = "zip-encrypt"
+name = "orbizip"
 path = "src/main.rs"
 
 [build-dependencies]

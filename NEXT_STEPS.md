@@ -1,10 +1,5 @@
 # Next Steps
 
-## Immediate
-
-1. Review and commit the completed `0.1.9` dark-mode work described in `CURRENT_WORK.md` as its
-   own application checkpoint.
-
 ## Planned
 
 1. Add a root `LICENSE` file matching the `MIT` license declared in `src-tauri/Cargo.toml` before

@@ -2,9 +2,9 @@
 
 ## System Purpose
 
-Zip Encrypt is a local desktop application for protecting selected files and folders. It can write
+OrbiZip is a local desktop application for packaging and protecting files and folders. It can write
 interoperable password-protected ZIP files or a secure `.zipenc` container that also conceals file
-and directory names. It can unlock `.zipenc` containers it created.
+and directory names. It can extract the ZIP and `.zipenc` archives it creates.
 
 ## High-Level Architecture
 
@@ -21,7 +21,7 @@ service, analytics integration, or external encryption executable.
 
 ### Frontend Shell
 
-`index.html` defines Protect and Unlock views, source/output controls, protection modes, password
+`index.html` defines Create and Unlock views, source/output controls, protection modes, password
 fields, compression controls, alerts, and result regions. `src/styles.css` provides the complete
 responsive visual system.
 
@@ -33,7 +33,7 @@ responsive visual system.
 - handles drag-and-drop paths from the current webview;
 - validates required UI fields and password confirmation;
 - maps UI compression choices to backend values;
-- invokes `create_archive`, `extract_container`, and `take_pending_open_files`;
+- invokes `create_archive`, `extract_archive`, and `take_pending_open_files`;
 - switches to Unlock when a `.zipenc` document is opened by the OS; and
 - renders progress, errors, and operation summaries.
 
@@ -42,30 +42,32 @@ Frontend validation is for feedback. Rust validation remains authoritative.
 ### Rust Application Backend
 
 `src-tauri/src/lib.rs` contains the Tauri commands and implementation. It validates paths,
-password presence, overwrite policy, and compression ranges before selecting the ZIP or secure
+password requirements, overwrite policy, and compression ranges before selecting the ZIP or secure
 container pipeline. `src-tauri/src/main.rs` is only the executable entry point.
 
 ### ZIP Pipeline
 
-Compatible and Strong modes traverse each source with `walkdir` without following links. Files
-are Deflate-compressed through the `zip` crate. Compatible mode applies deprecated ZipCrypto;
-Strong mode applies WinZip AES-256. Directory entries are stored, and regular files receive
-Unix-style permissions in their archive metadata.
+Compatible and Strong modes traverse each source with `walkdir` without following links. The
+`zip` crate stores files at compression level 0 and uses Deflate at levels 1 through 9. With
+password protection enabled, Compatible applies legacy ZipCrypto and Strong applies WinZip
+AES-256. With password protection off, both write unencrypted ZIP entries. Directory entries use
+Stored, and regular files receive Unix-style permissions in their archive metadata.
 
 ### Secure Container Pipeline
 
-The writer constructs a TAR stream containing a format manifest and selected source trees, feeds
-it through a Zstandard encoder, and wraps the compressed stream in age passphrase encryption. The
-final file uses `.zipenc`.
+The writer constructs a TAR stream containing a format manifest and selected source trees,
+encodes it as a Zstandard frame, and wraps the frame in age passphrase encryption. The No
+Compression preset writes only raw blocks inside that frame. The final file uses `.zipenc`.
 
 The reader reverses the pipeline (`age -> Zstandard -> TAR`), validates every output path, skips
 the internal manifest, and extracts only regular files and directories into staging.
 
 ### Native File Association
 
-`src-tauri/tauri.conf.json` registers `.zipenc` as `com.orbit.zipencrypt.container`. Rust captures
-both startup arguments and native open events. A mutex-protected queue bridges cold-start timing;
-the frontend drains it and listens for `zipenc-opened` while running.
+`src-tauri/tauri.conf.json` registers `.zipenc` as `com.orbit.zipencrypt.container`. The macOS
+override also registers OrbiZip as an alternate viewer for `public.zip-archive`. Rust captures
+startup arguments and native open events. The frontend drains the queue after registering its
+`archive-opened` listener and waits for any active archive operation before switching to Unlock.
 
 ## Data Flows
 
@@ -81,16 +83,17 @@ the frontend drains it and listens for `zipenc-opened` while running.
 6. If overwrite is allowed, the old destination is removed only after the new output succeeds.
 7. The temporary file is renamed to the requested output and statistics return to the UI.
 
-### Unlock Secure Container
+### Extract ZIP or Secure Container
 
-1. The UI sends a `ContainerExtractRequest` containing the container, destination directory,
+1. The UI sends an `ExtractRequest` containing the archive, destination directory,
    password, and overwrite preference.
 2. Rust creates a unique staging directory under the destination.
-3. age decrypts, Zstandard decompresses, and TAR entries are inspected.
+3. For a Secure Container, age decrypts and Zstandard decodes the TAR stream. For a ZIP,
+   the ZIP reader handles Stored and Deflate entries with optional ZipCrypto or WinZip AES.
 4. `safe_extract_path` rejects absolute, parent, prefix, and root components.
 5. Regular files/directories are written to staging; unsupported entry types are skipped.
-6. Rust preflights destination collisions when overwrite is disabled, then moves top-level staged
-   outputs into place and removes staging.
+6. Rust checks for destination collisions and protects the source archive from replacement,
+   then moves top-level staged outputs into place and removes staging.
 
 ## Persistence and State
 

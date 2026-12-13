@@ -3,20 +3,48 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Zip Encrypt</title>
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      (() => {
+        let preference = "system";
+        try {
+          const savedPreference =
+            localStorage.getItem("orbizip-theme") ?? localStorage.getItem("zip-encrypt-theme");
+          if (savedPreference === "light" || savedPreference === "dark") {
+            preference = savedPreference;
+          }
+        } catch {
+          // The app still follows the system theme when storage is unavailable.
+        }
+        const dark =
+          preference === "dark" ||
+          (preference === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+        document.documentElement.dataset.themePreference = preference;
+      })();
+    </script>
+    <title>OrbiZip</title>
   </head>
   <body>
     <div id="app">
       <header class="topbar">
         <div>
-          <h1>Zip Encrypt</h1>
+          <h1>OrbiZip</h1>
           <p id="statusText" class="status-text">Ready</p>
         </div>
         <div class="topbar-actions">
           <div class="task-switch" role="tablist" aria-label="Task">
-            <button id="protectTab" class="is-active" type="button" role="tab" aria-selected="true">Protect</button>
+            <button id="protectTab" class="is-active" type="button" role="tab" aria-selected="true">Create</button>
             <button id="unlockTab" type="button" role="tab" aria-selected="false">Unlock</button>
           </div>
+          <label class="theme-control">
+            <span>Appearance</span>
+            <select id="themeSelect" aria-label="Appearance">
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
           <button id="clearButton" class="quiet-button" type="button" title="Clear selected sources">
             Clear
           </button>
@@ -53,7 +81,7 @@
             </div>
           </label>
 
-          <div id="modeSlider" class="mode-slider" role="radiogroup" aria-label="Protection mode">
+          <div id="modeSlider" class="mode-slider" role="radiogroup" aria-label="Archive mode">
             <span id="modeThumb" class="mode-thumb" aria-hidden="true"></span>
             <button
               id="compatibleLabel"
@@ -63,7 +91,7 @@
               aria-checked="true"
               data-mode="compatible"
             >
-              Compatible
+              Compatible ZIP
             </button>
             <button
               id="strongLabel"
@@ -86,37 +114,45 @@
               Secure Container
             </button>
           </div>
-          <div class="mode-notes">
-            <p id="compatibleNote"><strong>Compatible ZIP:</strong> opens with built-in ZIP tools on most computers. Uses weak legacy encryption. Files and folder names inside the ZIP remain visible without the password.</p>
-            <p id="strongNote" hidden><strong>Strong ZIP:</strong> AES-256 protection; some built-in ZIP tools require another app. Files and folder names inside the ZIP remain visible without the password.</p>
-            <p id="secureNote" hidden><strong>Secure Container:</strong> modern authenticated encryption that also hides filenames. Requires Zip Encrypt or compatible recovery tools to unlock.</p>
+          <div class="mode-notes" aria-live="polite">
+            <p id="compatibleNote">Uses weak legacy ZipCrypto for broader compatibility. Files and folder names inside the ZIP remain visible without the password.</p>
+            <p id="strongNote" hidden>Uses AES-256 encryption. Open with OrbiZip or a ZIP extractor that supports WinZip AES. File and folder names inside the ZIP remain visible without the password.</p>
+            <p id="plainZipNote" hidden>Creates a standard, unencrypted .zip. Anyone with the archive can see and extract its contents.</p>
+            <p id="secureNote" hidden>Creates a .zipenc container that encrypts contents and hides file and folder names. Set a password to create it. Use that password with OrbiZip or compatible tools to unlock it.</p>
           </div>
 
-          <label class="field">
-            <span>Password</span>
-            <input
-              id="password"
-              type="password"
-              autocomplete="new-password"
-              aria-describedby="passwordError"
-            />
+          <label id="passwordProtectControl" class="inline-control">
+            <input id="passwordProtect" type="checkbox" aria-controls="passwordFields" checked />
+            <span>Password protect</span>
           </label>
 
-          <label class="field">
-            <span>Confirm</span>
-            <input
-              id="confirmPassword"
-              type="password"
-              autocomplete="new-password"
-              aria-describedby="passwordError"
-            />
-          </label>
-          <p id="passwordError" class="field-error" aria-live="polite"></p>
+          <div id="passwordFields">
+            <label class="field">
+              <span>Password</span>
+              <input
+                id="password"
+                type="password"
+                autocomplete="new-password"
+                aria-describedby="passwordError"
+              />
+            </label>
 
-          <label class="inline-control">
-            <input id="showPassword" type="checkbox" />
-            <span>Show password</span>
-          </label>
+            <label class="field">
+              <span>Confirm password</span>
+              <input
+                id="confirmPassword"
+                type="password"
+                autocomplete="new-password"
+                aria-describedby="passwordError"
+              />
+            </label>
+            <p id="passwordError" class="field-error" aria-live="polite"></p>
+
+            <label class="inline-control">
+              <input id="showPassword" type="checkbox" />
+              <span>Show password</span>
+            </label>
+          </div>
 
           <div class="compression-section">
             <button
@@ -132,27 +168,32 @@
             <div id="compressionDetails" class="compression-details" hidden>
               <div id="zipCompressionOptions">
                 <div class="slider-row">
-                  <input id="compressionLevel" type="range" min="0" max="9" step="1" value="6" />
-                  <output id="compressionOutput">6</output>
+                  <input id="compressionLevel" type="range" min="0" max="9" step="1" value="6" aria-label="ZIP compression level" />
+                  <output id="compressionOutput" for="compressionLevel">6</output>
                 </div>
                 <div class="compression-help">
-                  <p><strong>0:</strong> fastest, essentially no compression. Good when you just want password protection and packaging.</p>
-                  <p><strong>1-3:</strong> fast compression, modest size savings.</p>
-                  <p><strong>4-6:</strong> balanced. Usually the best everyday range.</p>
-                  <p><strong>7-8:</strong> smaller output, more CPU time.</p>
-                  <p><strong>9:</strong> maximum compression effort. Often much slower, usually only a tiny bit smaller than 6.</p>
+                  <p><strong>0 (Stored)</strong> packages files without compressing them. Good for JPEGs, videos, and other already compressed files. Good for packaging multiple files for internet delivery using OrbiTransfer, OrbiStation, or other file services.</p>
+                  <p><strong>1-3</strong> use fast compression for modest size savings.</p>
+                  <p><strong>4-6</strong> balance speed and size. Level 6 is the default.</p>
+                  <p><strong>7-8</strong> spend more time trying to reduce size.</p>
+                  <p><strong>9</strong> uses the most compression effort, often for small additional savings.</p>
                 </div>
               </div>
               <div id="secureCompressionOptions" class="secure-compression-options" hidden>
-                <p class="compression-intro">Secure Container compresses contents with Zstandard before encryption. Balanced is recommended for most files.</p>
-                <div class="compression-presets" role="radiogroup" aria-label="Secure Container compression">
+                <div class="compression-presets" role="radiogroup" aria-label="Secure Container compression" aria-describedby="secureCompressionNote">
+                  <button
+                    id="compressionNone"
+                    class="compression-preset"
+                    type="button"
+                    role="radio"
+                    aria-checked="false"
+                  >No Compression</button>
                   <button
                     id="compressionFast"
                     class="compression-preset"
                     type="button"
                     role="radio"
                     aria-checked="false"
-                    data-preset="fast"
                   >Fast</button>
                   <button
                     id="compressionBalanced"
@@ -160,7 +201,6 @@
                     type="button"
                     role="radio"
                     aria-checked="true"
-                    data-preset="balanced"
                   >Balanced</button>
                   <button
                     id="compressionSmaller"
@@ -168,9 +208,9 @@
                     type="button"
                     role="radio"
                     aria-checked="false"
-                    data-preset="smaller"
                   >Smaller</button>
                 </div>
+                <p id="secureCompressionNote" class="compression-intro" aria-live="polite">Uses Zstandard before encryption to balance speed and size. Recommended for most files.</p>
               </div>
             </div>
           </div>
@@ -191,19 +231,19 @@
       <main id="unlockWorkspace" class="workspace" hidden>
         <section class="panel sources-panel" aria-labelledby="unlockTitle">
           <div class="panel-head">
-            <h2 id="unlockTitle">Container</h2>
+            <h2 id="unlockTitle">Archive</h2>
           </div>
 
           <label class="field">
-            <span>Open</span>
+            <span>Open ZIP or Secure Container</span>
             <div class="path-row">
-              <input id="unlockContainerPath" type="text" spellcheck="false" />
-              <button id="pickContainerButton" type="button">Browse</button>
+              <input id="unlockArchivePath" type="text" spellcheck="false" />
+              <button id="pickArchiveButton" type="button">Browse</button>
             </div>
           </label>
 
           <label class="field">
-            <span>Unlock To</span>
+            <span>Extract To</span>
             <div class="path-row">
               <input id="unlockOutputPath" type="text" spellcheck="false" />
               <button id="pickUnlockOutputButton" type="button">Browse</button>
@@ -217,8 +257,8 @@
           </div>
 
           <label class="field">
-            <span>Password</span>
-            <input id="unlockPassword" type="password" autocomplete="current-password" />
+            <span id="unlockPasswordLabel">Password (if protected)</span>
+            <input id="unlockPassword" type="password" autocomplete="current-password" placeholder="Leave blank for an unencrypted ZIP" />
           </label>
 
           <label class="inline-control">
@@ -233,7 +273,7 @@
 
           <div id="unlockAlert" class="archive-alert" role="alert" hidden></div>
 
-          <button id="unlockButton" class="primary-button" type="button">Unlock Container</button>
+          <button id="unlockButton" class="primary-button" type="button">Extract Archive</button>
 
           <div id="unlockResultPanel" class="result-panel" hidden></div>
         </section>
